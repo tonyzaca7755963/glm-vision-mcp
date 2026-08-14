@@ -25,6 +25,7 @@ const {
 const config = require('./lib/config');
 const source = require('./lib/source');
 const zhipu = require('./lib/zhipu');
+const gemini = require('./lib/gemini');
 
 const server = new Server(
   {
@@ -42,10 +43,11 @@ const server = new Server(
 const GLM_VISION_ANALYZE = {
   name: 'glm_vision_analyze',
   description:
-    '使用智谱 GLM-4.6V-Flash 视觉模型分析图片、视频、PDF 或文档（本地路径或公网 URL）。' +
+    '多后端视觉分析工具：默认智谱 GLM-4.6V-Flash（图片/视频/PDF/文档），可选 Google Gemini（图片，OpenAI 兼容端点）。' +
     '适用于：看懂截图/照片/界面、OCR 读取文字、总结视频画面、解析 PDF/图表/表格、找画面重点等。' +
     '返回结构化结果：answer（结论）、evidence（时间戳/页码/区域证据）、confidence（置信度）、warnings。' +
-    '注意：一次调用只支持单一媒体类型；本地图片自动转 Base64；本地视频/文件优先用公网 URL，必要时以 data URI 尝试。',
+    '注意：一次调用只支持单一媒体类型；本地图片自动转 Base64；本地视频/文件优先用公网 URL，必要时以 data URI 尝试。' +
+    'provider 参数：auto（默认，GLM 优先，限流自动回退 Gemini）/ glm / gemini（仅图片）。',
   inputSchema: {
     type: 'object',
     properties: {
@@ -77,6 +79,13 @@ const GLM_VISION_ANALYZE = {
       timestamp_hint: {
         type: 'string',
         description: '视频分析的时间范围提示，例如 "00:00-01:30" 或 "只看最后 10 秒"。',
+      },
+      provider: {
+        type: 'string',
+        enum: ['auto', 'glm', 'gemini'],
+        default: 'auto',
+        description:
+          '后端模型：glm=智谱 GLM-4.6V-Flash；gemini=Google Gemini（仅支持图片）；auto=优先 GLM，限流/5xx/无 Key 时自动回退 Gemini（图片）。',
       },
     },
     required: ['source', 'prompt'],
@@ -110,7 +119,11 @@ function validateArgs(args) {
     typeof args.timestamp_hint === 'string' && args.timestamp_hint.trim()
       ? args.timestamp_hint.trim().slice(0, 200)
       : '';
-  return { source: args.source.trim(), mediaType, prompt: args.prompt.trim(), thinking, responseFormat, timestampHint };
+  let provider = args.provider || config.defaultProvider || 'auto';
+  if (!['auto', 'glm', 'gemini'].includes(provider)) {
+    throw new McpError(ErrorCode.InvalidParams, `provider 只能是 auto/glm/gemini，收到: ${provider}`);
+  }
+  return { source: args.source.trim(), mediaType, prompt: args.prompt.trim(), thinking, responseFormat, timestampHint, provider };
 }
 
 /** 按媒体类型生成给模型的系统指令前缀 */
@@ -180,7 +193,7 @@ function buildResult({ model, mediaType, answer, reasoning, evidence, confidence
 
 /** 主工具实现 */
 async function handleAnalyze(args) {
-  const { source: src, mediaType, prompt, thinking, responseFormat, timestampHint } = validateArgs(args);
+  const { source: src, mediaType, prompt, thinking, responseFormat, timestampHint, provider } = validateArgs(args);
 
   // 1) 解析来源（含本地路径安全校验）
   const extraDirs = [process.cwd(), require('path').resolve(__dirname)];
@@ -193,28 +206,60 @@ async function handleAnalyze(args) {
   const sysPrompt = buildSystemPrompt(rs.media_type, timestampHint, responseFormat);
   const userPrompt = `${sysPrompt}\n\n用户问题：${prompt}`;
 
-  // 3) 调用智谱
+  // 3) 调用后端（glm / gemini / auto：GLM 优先，限流·5xx·无 Key·超时时图片自动回退 Gemini）
   const timeoutMs = rs.media_type === 'image' ? config.imageTimeoutMs : config.requestTimeoutMs;
   let out;
-  try {
-    out = await zhipu.callZhipu({
+  let usedProvider = provider === 'gemini' ? 'gemini' : 'glm';
+  let fallbackReason = null;
+  const tryGemini = async () =>
+    gemini.callGemini({
       mediaType: rs.media_type,
       mediaUrl: rs.url,
       prompt: userPrompt,
       thinking,
       responseFormat,
-      timeoutMs,
+      // Gemini 走代理较慢，用独立超时（默认 120s），不受 GLM 图片超时（60s）限制
+      timeoutMs: config.geminiRequestTimeoutMs,
     });
-  } catch (e) {
-    if (e instanceof zhipu.ProviderError) {
-      throw new McpError(ErrorCode.InternalError, `[${e.code}] ${e.message}`, e.meta);
+  if (provider === 'gemini') {
+    out = await tryGemini();
+  } else {
+    try {
+      out = await zhipu.callZhipu({
+        mediaType: rs.media_type,
+        mediaUrl: rs.url,
+        prompt: userPrompt,
+        thinking,
+        responseFormat,
+        timeoutMs,
+      });
+    } catch (e) {
+      const canFallback =
+        provider === 'auto' &&
+        e instanceof zhipu.ProviderError &&
+        rs.media_type === 'image' &&
+        config.geminiHasApiKey &&
+        ['RATE_LIMITED', 'PROVIDER_ERROR', 'NO_API_KEY', 'TIMEOUT'].includes(e.code);
+      if (!canFallback) {
+        if (e instanceof zhipu.ProviderError) {
+          throw new McpError(ErrorCode.InternalError, `[${e.code}] ${e.message}`, e.meta);
+        }
+        throw new McpError(ErrorCode.InternalError, `视觉分析失败: ${e && e.message ? e.message : '未知错误'}`);
+      }
+      fallbackReason = e.code;
+      usedProvider = 'gemini';
+      out = await tryGemini();
     }
-    throw new McpError(ErrorCode.InternalError, `视觉分析失败: ${e && e.message ? e.message : '未知错误'}`);
   }
 
   // 4) 提取证据 + 组装返回
   const evidence = extractEvidence(out.content, rs.media_type);
   const warnings = [];
+  if (fallbackReason) {
+    warnings.push(
+      `GLM 后端${fallbackReason === 'NO_API_KEY' ? '未配置 Key' : `失败（${fallbackReason}）`}，已自动回退 Gemini 完成本次分析。`
+    );
+  }
   if (rs.data_uri && rs.media_type !== 'image') {
     warnings.push(
       '本地视频/文件以 data URI 上传，智谱官方未承诺支持该形式；若分析失败请改用公网 URL。'
@@ -235,7 +280,7 @@ async function handleAnalyze(args) {
   };
 
   const result = buildResult({
-    model: config.model,
+    model: usedProvider === 'gemini' ? config.geminiModel : config.model,
     mediaType: rs.media_type,
     answer: out.content,
     reasoning: out.reasoning,
@@ -248,7 +293,8 @@ async function handleAnalyze(args) {
 
   // 首次上传本地文件的隐私提示（不重复出现在每次返回，由调用方 Skill 负责提示；这里作为元数据标注）
   if (rs.local && config.privacyNoticeEnabled) {
-    result.privacy_notice = `该本地文件（${rs.name}，${rs.size || 0} 字节）将发送给智谱 AI（${config.model}）进行视觉分析。`;
+    const label = usedProvider === 'gemini' ? 'Google Gemini' : '智谱 AI';
+    result.privacy_notice = `该本地文件（${rs.name}，${rs.size || 0} 字节）将发送给 ${label}（${usedProvider === 'gemini' ? config.geminiModel : config.model}）进行视觉分析。`;
   }
 
   return {
