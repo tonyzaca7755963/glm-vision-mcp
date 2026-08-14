@@ -1,6 +1,6 @@
 # glm-vision-mcp
 
-一个基于 **Model Context Protocol (MCP)** 的视觉理解服务，将智谱 GLM 视觉模型（`glm-4.6v-flash`）封装为 MCP 工具 `glm_vision_analyze`，通过 **stdio** 方式运行，让任意支持 MCP 的客户端（如 IDE、Claude、DeepSeek Harness 等）都能分析图片、视频、PDF 与文档，并获得带时间戳 / 页码 / 区域坐标的结构化结果。
+一个基于 **Model Context Protocol (MCP)** 的视觉理解服务，将智谱 GLM（`glm-4.6v-flash`）与 Google Gemini（`gemini-3.5-flash`，可选）视觉模型封装为 MCP 工具 `glm_vision_analyze`，通过 **stdio** 方式运行，让任意支持 MCP 的客户端（如 IDE、Claude、DeepSeek Harness 等）都能分析图片、视频、PDF 与文档，并获得带时间戳 / 页码 / 区域坐标的结构化结果。
 
 ---
 
@@ -13,6 +13,7 @@
 - **复杂推理可选**：`thinking` 参数开关键控式推理，默认关闭以节省额度。
 - **灵活输出格式**：`response_format` 支持 `text` / `json`。
 - **超时与重试**：对 429 / 5xx / 网络错误自动重试（默认最多 2 次，指数退避），支持分媒体类型超时。
+- **双后端可选**：`provider` 参数支持 `glm` / `gemini` / `auto`（默认）——`auto` 时 GLM 优先，限流 / 5xx / 无 Key / 超时时图片自动回退 Gemini；Gemini 走 OpenAI 兼容端点，自动使用系统代理（undici ProxyAgent）。
 - **洁浔的 stdio 通道**：作为 stdio MCP server 运行，日志走 stderr，不污染协议通道。
 - **DeepSeek Harness 接入层**（见 `dsh-integration/`）：自动路由含图步骤、物化附件、剔除图片块，全程不切换模型。
 
@@ -32,7 +33,8 @@
 │   ├── config.js                # 配置读取（环境变量 / .env / 默认值，含路径白名单）
 │   ├── safety.js                # 路径与来源安全校验
 │   ├── source.js                # 本地 / 公网来源解析与媒体类型推断
-│   └── zhipu.js                 # 智谱 API 封装（调用、重试、错误分类）
+│   ├── zhipu.js                 # 智谱 API 封装（调用、重试、错误分类）
+│   └── gemini.js                # Google Gemini 后端（OpenAI 兼容端点 + 代理支持）
 ├── docs/
 │   ├── INSTALL.md               # 安装说明
 │   ├── TESTING.md               # 测试说明
@@ -55,6 +57,7 @@
 
 - **Node.js 18+**
 - **智谱开放平台 API Key**：前往 <https://open.bigmodel.cn> 控制台创建。
+- **（可选）Google AI API Key**：如需 Gemini 后端（`provider=gemini` 或 `auto` 回退），前往 Google AI Studio 获取，配置到环境变量 `GOOGLE_API_KEY` / `GEMINI_API_KEY`。
 
 ### 安装依赖
 
@@ -90,6 +93,13 @@ GLM_BASE_URL=https://open.bigmodel.cn/api/paas/v4
 
 # 可选：额外允许读取的本地目录（逗号分隔，默认仅允许当前工作区 + 配置目录 + 系统临时目录）
 GLM_ALLOWED_DIRS=
+
+# 可选：Gemini 后端（provider=gemini / auto 回退时使用）
+GOOGLE_API_KEY=your_google_key_here    # 或 GEMINI_API_KEY
+GEMINI_MODEL=gemini-3.5-flash
+# GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
+# GEMINI_REQUEST_TIMEOUT_MS=120000      # Gemini 走代理较慢，独立超时（默认 120s）
+# VISION_PROVIDER=auto                  # 默认后端：glm | gemini | auto
 ```
 
 > 更完整的可选配置（请求 / 图片超时、重试次数、分媒体类型大小上限、本地视频 / 文件 data URI 开关、隐私提示开关、`GLM_ALLOW_TMP` 等）请参阅 `.env.example`。
@@ -111,6 +121,22 @@ npm test
 ```
 
 也可使用 `dsh-integration/` 下的验证脚本（见「验证」）。
+
+### 工具参数与后端选择
+
+`glm_vision_analyze` 主要参数：
+
+| 参数 | 说明 |
+|---|---|
+| `source`（必填） | 本地绝对路径或 http(s) 公网 URL |
+| `prompt`（必填） | 视觉分析指令 |
+| `provider` | `auto`（默认）/ `glm` / `gemini`。`auto` 时 GLM 优先，限流 / 5xx / 无 Key / 超时自动回退 Gemini（仅图片） |
+| `media_type` | `auto` / `image` / `video` / `file` |
+| `thinking` | 复杂推理开关（GLM 支持；Gemini 忽略） |
+| `response_format` | `text` / `json` |
+| `timestamp_hint` | 视频时间范围提示 |
+
+> Gemini 后端仅支持图片；视频 / PDF / 文档请用 `glm`。Gemini 走代理延迟较高（约 30-120s），超时阈值独立配置（`GEMINI_REQUEST_TIMEOUT_MS`，默认 120s）。
 
 ---
 
@@ -134,6 +160,9 @@ insert:
       env:
         GLM_MODEL: glm-4.6v-flash
         GLM_BASE_URL: https://open.bigmodel.cn/api/paas/v4
+        # 可选：Gemini 后端（key 在项目 .env 的 GOOGLE_API_KEY / GEMINI_API_KEY）
+        GEMINI_MODEL: gemini-3.5-flash
+        GEMINI_REQUEST_TIMEOUT_MS: 120000
 
   - id: vision-mcp-router
     name: ./vision-mcp-router.mjs
@@ -186,7 +215,7 @@ insert:
 
 - **`.env` 绝不入库**：`ZHIPU_API_KEY` 等密钥只存在于本地 `.env`（已被 `.gitignore` 排除）或系统 / 用户环境变量中。任何代码、配置明文、日志都不应出现密钥明文。建议仅把 API Key 配在系统环境变量，避免其出现在 `mcp.json`、源码或日志中。
 - **路径白名单机制**：本地来源仅在**允许目录**内开放读取。默认仅允许当前工作区、项目（配置）目录与系统临时目录；如确需放宽，通过 `GLM_ALLOWED_DIRS`（逗号分隔）显式声明，并可在严格模式下用 `GLM_ALLOW_TMP=false` 关闭临时目录访问。路径不在白名单内会返回 `PATH_NOT_ALLOWED`。
-- **隐私提示**：默认开启本地文件上传前的隐私提示，提醒用户该文件将发送给智谱 AI 进行分析。
+- **隐私提示**：默认开启本地文件上传前的隐私提示，提醒用户该文件将发送给所选后端（智谱 AI 或 Google Gemini）进行分析。
 - **错误分类**：对 `NO_API_KEY`、`AUTH_FAILED`、`RATE_LIMITED`、`MODEL_NOT_FOUND`、`PATH_NOT_ALLOWED`、`SENSITIVE_PATH` 等错误进行归类并如实返回，便于客户端处理。
 
 ---
